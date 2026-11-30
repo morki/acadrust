@@ -4562,6 +4562,29 @@ mod tests {
         let _ = std::fs::remove_file(root.join("mini.shx"));
         let _ = std::fs::remove_dir(root);
     }
+
+    #[test]
+    fn font_lookup_matches_case_insensitively_and_finds_the_fonts_subdir() {
+        let root = std::env::temp_dir().join(format!(
+            "acadrust-render-font-lookup-subdir-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(root.join("Fonts")).unwrap();
+        std::fs::write(root.join("Fonts").join("simplex.shx"), b"font").unwrap();
+        std::fs::write(root.join("Fonts").join("Arial.TTF"), b"font").unwrap();
+        // AutoCAD is case-insensitive, so a drawing that names SIMPLEX.shx
+        // must find an on-disk simplex.shx, including in a shipped Fonts
+        // subfolder such as an eTransmit package.
+        let found = find_font_file(&[root.clone()], "SIMPLEX.shx", &["shp", "shx", ""]);
+        assert_eq!(found, Some(root.join("Fonts").join("simplex.shx")));
+        let ttf = find_font_file(&[root.clone()], "arial.ttf", &["ttf", ""]);
+        assert_eq!(ttf, Some(root.join("Fonts").join("Arial.TTF")));
+        // An exact match in the directory itself still wins over the subdir.
+        std::fs::write(root.join("exact.shx"), b"font").unwrap();
+        let exact = find_font_file(&[root.clone()], "exact.shx", &["shp", "shx", ""]);
+        assert_eq!(exact, Some(root.join("exact.shx")));
+        let _ = std::fs::remove_dir_all(root);
+    }
 }
 
 fn point_along(points: &[Vector3], distance: f64) -> Option<(Vector3, Vector3)> {

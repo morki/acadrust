@@ -16,7 +16,9 @@ use crate::types::{Color, Handle, LineWeight, Vector2, Vector3};
 use super::visual_style::{
     EdgeMode, FaceColorMode, FaceShading, LightingModel, StandardVisualStyle, VisualStyleRequest,
 };
-use super::{compile, CompileOptions, Curve, DisplaySpace, DrawPath, SolidStyle, View};
+use super::{
+    acadrust_shx, compile, CompileOptions, Curve, DisplaySpace, DrawPath, SolidStyle, View,
+};
 
 fn doc() -> CadDocument {
     CadDocument::new()
@@ -1234,6 +1236,41 @@ fn shp_text_draws_the_letter_strokes() {
 }
 
 #[test]
+fn shp_text_resolves_fonts_shipped_in_the_fonts_subdir() {
+    // eTransmit ships a drawing plus a Fonts subfolder, often with different
+    // letter casing than the style table records. The compiler must find e.g.
+    // Fonts/isocpeur.shx when the style names ISOCPEUR.shx.
+    let dir = std::env::temp_dir().join(format!(
+        "acadrust-render-font-subdir-{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(dir.join("Fonts")).unwrap();
+    std::fs::write(
+        dir.join("Fonts").join("isocpeur.shx"),
+        acadrust_shx().to_vec(),
+    )
+    .unwrap();
+    let mut doc = doc();
+    let mut style = TextStyle::new("ISOCP");
+    style.font_file = "ISOCPEUR.shx".to_string();
+    style.is_shape_file = true;
+    doc.text_styles.add(style).unwrap();
+    let mut text = Text::with_value("A", Vector3::ZERO).with_height(6.0);
+    text.style = "ISOCP".to_string();
+    doc.add_entity(EntityType::Text(text)).unwrap();
+    let mut options = CompileOptions::default();
+    options.font_dirs.push(dir.clone());
+    let scene = compile(&doc, &options);
+    assert!(
+        scene.skipped.is_empty(),
+        "style font was not resolved: {:?}",
+        scene.skipped
+    );
+    assert!(!scene.strokes.is_empty());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn shp_text_accepts_an_in_memory_font_file() {
     let mut doc = doc();
     doc.text_styles.get_mut("Standard").unwrap().font_file = "mini.shp".to_string();
@@ -2393,13 +2430,21 @@ fn sphere_face_with_trims(
         for (i, edge) in edges.iter().enumerate() {
             let next = base + ((i + 1) % edges.len()) as i32;
             let previous = base + ((i + edges.len() - 1) % edges.len()) as i32;
-            let (next, previous) = if reversed { (previous, next) } else { (next, previous) };
+            let (next, previous) = if reversed {
+                (previous, next)
+            } else {
+                (next, previous)
+            };
             sat.add_coedge(
                 SatPointer::new(next),
                 SatPointer::new(previous),
                 SatPointer::NULL,
                 SatPointer::new(*edge),
-                if reversed { Sense::Reversed } else { Sense::Forward },
+                if reversed {
+                    Sense::Reversed
+                } else {
+                    Sense::Forward
+                },
                 SatPointer::new(loop_index),
             );
         }
