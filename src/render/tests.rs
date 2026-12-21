@@ -10045,6 +10045,252 @@ fn characters_a_truetype_face_lacks_are_drawn_from_a_face_that_has_them() {
     assert_eq!(scene.fallbacks[0].kind, "Text");
 }
 
+/// The strokes a scene drew, each by its first and last x.
+fn spans(scene: &super::Scene) -> Vec<(f64, f64)> {
+    scene
+        .strokes
+        .iter()
+        .filter_map(|stroke| Some((stroke.points.first()?.x, stroke.points.last()?.x)))
+        .collect()
+}
+
+#[test]
+fn a_character_the_shx_fonts_lack_is_drawn_by_a_truetype_fallback_font() {
+    // The SHX font has `A` (a bar 4 units long) and its question mark (2);
+    // a western drawing has no `č` in it.
+    let shx = bars(&[(0x3F, 2), (0x41, 4)]);
+    let sans = Made {
+        only: Some('č'),
+        ..Made::family("Sans")
+    };
+    let mut options = with_fonts(&[("bars.shx", shx), ("sans.ttf", sans.file())]);
+    let doc = text_doc("bars.shx", "AčA");
+    // Without a fallback font the question mark stands in, reported.
+    let scene = compile(&doc, &options);
+    assert!(scene.glyphs.is_empty());
+    assert_eq!(scene.fallbacks.len(), 1);
+    assert!((reach(&scene) - 10.0).abs() < 1e-9, "{}", reach(&scene));
+    // With one, its glyph takes the room it needs between the bars.
+    options.fallback_font = Some("sans.ttf".to_string());
+    let scene = compile(&doc, &options);
+    assert!(scene.fallbacks.is_empty(), "{:?}", scene.fallbacks);
+    let runs: Vec<(&str, &str)> = scene
+        .glyphs
+        .iter()
+        .map(|run| (run.text.as_str(), run.font.as_str()))
+        .collect();
+    assert_eq!(runs, [("č", "sans.ttf")]);
+    let run = &scene.glyphs[0];
+    // At the SHX capitals' height, on the baseline after the first bar.
+    assert!((run.height - 6.0).abs() < 1e-9, "{}", run.height);
+    assert!((run.anchor.x - 4.0).abs() < 1e-9 && run.anchor.y.abs() < 1e-9);
+    assert_eq!((run.horizontal, run.vertical), (0, 0));
+    let spans = spans(&scene);
+    assert_eq!(spans.len(), 2, "{spans:?}");
+    assert!((spans[0].0 - 0.0).abs() < 1e-9 && (spans[0].1 - 4.0).abs() < 1e-9);
+    // The second bar starts where the stand-in's room ends.
+    let room = spans[1].0 - 4.0;
+    assert!(room > 0.0, "{spans:?}");
+    assert!((spans[1].1 - spans[1].0 - 4.0).abs() < 1e-9);
+    assert!(
+        (run.width_factor - 1.0).abs() < 1e-6,
+        "{}",
+        run.width_factor
+    );
+    let listed: Vec<&str> = scene.fonts.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(listed, ["sans.ttf"]);
+    // Centred text is centred on its point with the stand-in's room.
+    let mut doc = text_doc("bars.shx", "AčA");
+    for entity in doc.entities_mut() {
+        if let EntityType::Text(text) = entity {
+            text.horizontal_alignment = crate::entities::TextHorizontalAlignment::Center;
+            text.alignment_point = Some(Vector3::ZERO);
+        }
+    }
+    let scene = compile(&doc, &options);
+    let spans = super_spans(&scene);
+    let half = (8.0 + room) / 2.0;
+    assert!(
+        (spans.0 + half).abs() < 1e-9 && (spans.1 - half).abs() < 1e-9,
+        "{spans:?}"
+    );
+    assert!((scene.glyphs[0].anchor.x - (4.0 - half)).abs() < 1e-9);
+    // A character the fallback font lacks too keeps the question mark.
+    let scene = compile(&text_doc("bars.shx", "AžA"), &options);
+    assert!(scene.glyphs.is_empty());
+    assert_eq!(scene.fallbacks.len(), 1);
+}
+
+/// The leftmost and rightmost x of what a scene stroked.
+fn super_spans(scene: &super::Scene) -> (f64, f64) {
+    scene
+        .strokes
+        .iter()
+        .flat_map(|stroke| &stroke.points)
+        .fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), point| {
+            (low.min(point.x), high.max(point.x))
+        })
+}
+
+#[test]
+fn a_character_the_shx_fonts_lack_is_drawn_by_an_shx_fallback_font() {
+    // `é` is 0xE9 in a western drawing: the fallback font has it (5 units
+    // long), the style's font does not.
+    let options = CompileOptions {
+        fallback_font: Some("more.shx".to_string()),
+        ..with_fonts(&[
+            ("bars.shx", bars(&[(0x3F, 2), (0x41, 4)])),
+            ("more.shx", bars(&[(0xE9, 5)])),
+        ])
+    };
+    let scene = compile(&text_doc("bars.shx", "AéA"), &options);
+    assert!(scene.fallbacks.is_empty() && scene.glyphs.is_empty());
+    let spans = spans(&scene);
+    let lengths: Vec<f64> = spans.iter().map(|(start, end)| end - start).collect();
+    assert_eq!(lengths, [4.0, 5.0, 4.0], "{spans:?}");
+    assert!((reach(&scene) - 13.0).abs() < 1e-9, "{}", reach(&scene));
+}
+
+#[test]
+fn an_mtext_measures_the_room_of_an_shx_stand_in() {
+    // The words wrap where the stand-in's width puts them: the room of `č`
+    // in the fallback face counts, not the question mark's 2 units.
+    let shx = bars(&[(0x3F, 2), (0x41, 4), (0x20, 1)]);
+    let sans = Made {
+        only: Some('č'),
+        ..Made::family("Sans")
+    };
+    let options = CompileOptions {
+        fallback_font: Some("sans.ttf".to_string()),
+        ..with_fonts(&[("bars.shx", shx), ("sans.ttf", sans.file())])
+    };
+    let mut doc = doc();
+    doc.text_styles.get_mut("Standard").unwrap().font_file = "bars.shx".to_string();
+    let mut mtext = MText::with_value("AčA", Vector3::ZERO).with_height(6.0);
+    mtext.rectangle_width = 0.0;
+    doc.add_entity(EntityType::MText(Box::new(mtext))).unwrap();
+    let scene = compile(&doc, &options);
+    assert!(scene.fallbacks.is_empty(), "{:?}", scene.fallbacks);
+    assert_eq!(scene.glyphs.len(), 1);
+    let drawn = spans(&scene);
+    assert_eq!(drawn.len(), 2, "{drawn:?}");
+    // The bars stand as far apart as in a TEXT: the stand-in's room.
+    let text = spans(&compile(&text_doc("bars.shx", "AčA"), &options));
+    let gap = |spans: &[(f64, f64)]| spans[1].0 - spans[0].0;
+    assert!(
+        (gap(&drawn) - gap(&text)).abs() < 1e-9,
+        "{drawn:?} {text:?}"
+    );
+}
+
+#[test]
+fn a_fallback_only_face_never_stands_in_for_a_family() {
+    // A drawing asks for Arial; Arimo was supplied as a font, Liberation
+    // Sans only as the fallback. Arial's look-alikes are Helvetica,
+    // Liberation Sans, Arimo and Nimbus Sans, in that order: a plain face
+    // of Liberation Sans would stand in ahead of Arimo, a fallback-only one
+    // does not.
+    let doc = family_doc("arial.ttf", "Arial", 0x22, "A");
+    let arimo = Made::family("Arimo").file();
+    let liberation = Made::family("Liberation Sans").file();
+    let fonts = super::FontLibrary::new()
+        .add_file("arimo.ttf", std::sync::Arc::clone(&arimo))
+        .add_fallback_file("liberation.ttf", std::sync::Arc::clone(&liberation));
+    let options = CompileOptions {
+        fonts: Some(fonts),
+        fallback_font: Some("liberation.ttf".to_string()),
+        ..CompileOptions::default()
+    };
+    let scene = compile(&doc, &options);
+    assert_eq!(scene.glyphs.len(), 1);
+    assert_eq!(scene.glyphs[0].font, "arimo.ttf");
+    assert_eq!(
+        scene.font_substitutions,
+        [("arial.ttf".to_string(), "arimo.ttf".to_string())]
+    );
+    // Supplied as a plain font, Liberation Sans comes first.
+    let plain = CompileOptions {
+        fonts: Some(
+            super::FontLibrary::new()
+                .add_file("arimo.ttf", arimo)
+                .add_file("liberation.ttf", liberation),
+        ),
+        ..options
+    };
+    assert_eq!(compile(&doc, &plain).glyphs[0].font, "liberation.ttf");
+}
+
+#[test]
+fn a_fallback_only_face_draws_only_as_the_fallback_font() {
+    let liberation = Made::family("Liberation Sans").file();
+    let only = |fallback: Option<&str>| CompileOptions {
+        fonts: Some(
+            super::FontLibrary::new()
+                .add_fallback_file("liberation.ttf", std::sync::Arc::clone(&liberation)),
+        ),
+        fallback_font: fallback.map(str::to_string),
+        ..CompileOptions::default()
+    };
+    // Not by the file a style names, its family or a generic kind.
+    for doc in [
+        text_doc("liberation.ttf", "A"),
+        family_doc("gone.ttf", "Liberation Sans", 0x22, "A"),
+        family_doc("gone.ttf", "Verdana", 0x22, "A"),
+    ] {
+        let scene = compile(&doc, &only(None));
+        assert!(scene.glyphs.is_empty(), "{:?}", scene.glyphs);
+        assert!(!scene.missing_fonts.is_empty());
+    }
+    // As the fallback font: a whole text whose font is missing...
+    let scene = compile(&text_doc("gone.shx", "A"), &only(Some("liberation.ttf")));
+    assert_eq!(scene.glyphs.len(), 1);
+    assert_eq!(scene.glyphs[0].font, "liberation.ttf");
+    assert_eq!(
+        scene.font_substitutions,
+        [("gone.shx".to_string(), "liberation.ttf".to_string())]
+    );
+    // ...and a character a face lacks, TrueType or SHX.
+    let han = Made {
+        only: Some('中'),
+        ..Made::family("Han")
+    };
+    let library = super::FontLibrary::new()
+        .add_file("standard.ttf", std::sync::Arc::<[u8]>::from(TEST_FONT))
+        .add_file("bars.shx", bars(&[(0x3F, 2), (0x41, 4)]))
+        .add_fallback_file("han.ttf", han.file());
+    let options = |fallback: Option<&str>| CompileOptions {
+        fonts: Some(library.clone()),
+        fallback_font: fallback.map(str::to_string),
+        ..CompileOptions::default()
+    };
+    let runs = |scene: &super::Scene| -> Vec<(String, String)> {
+        scene
+            .glyphs
+            .iter()
+            .map(|run| (run.text.clone(), run.font.clone()))
+            .collect()
+    };
+    let scene = compile(&text_doc("standard.ttf", "A中"), &options(Some("han.ttf")));
+    assert_eq!(
+        runs(&scene),
+        [
+            ("A".to_string(), "standard.ttf".to_string()),
+            ("中".to_string(), "han.ttf".to_string())
+        ]
+    );
+    assert!(scene.fallbacks.is_empty());
+    // Not named as the fallback, it is no face a character is taken from.
+    let scene = compile(&text_doc("standard.ttf", "A中"), &options(None));
+    assert_eq!(
+        runs(&scene),
+        [("A中".to_string(), "standard.ttf".to_string())]
+    );
+    assert_eq!(scene.fallbacks.len(), 1);
+    let scene = compile(&text_doc("bars.shx", "A中"), &options(Some("han.ttf")));
+    assert_eq!(runs(&scene), [("中".to_string(), "han.ttf".to_string())]);
+    assert!(scene.fallbacks.is_empty());
+}
+
 #[test]
 fn a_shapes_font_is_read_in_the_drawings_code_page() {
     // Windows-1250 has č at 0xE8: the font draws 5 units there, 2 for `?`.
