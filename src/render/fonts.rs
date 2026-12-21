@@ -180,6 +180,9 @@ enum Source {
     Memory {
         name: String,
         bytes: Arc<[u8]>,
+        /// Reached only as the compile's fallback font
+        /// ([`FontLibrary::add_fallback_file`]).
+        fallback_only: bool,
     },
     Dir {
         path: PathBuf,
@@ -283,6 +286,24 @@ impl FontLibrary {
         self.push(Source::Memory {
             name: file_name_of(&name.into()),
             bytes: bytes.into(),
+            fallback_only: false,
+        });
+        self
+    }
+
+    /// Adds a font held in memory that is reached only as the fallback font
+    /// ([`CompileOptions::fallback_font`](super::CompileOptions::fallback_font)
+    /// names it by `name`): it draws a text whose font is not found, and a
+    /// character the font of a text lacks, SHX or TrueType. It never stands
+    /// in as a family: a style that names it, asks for its family, or wants a
+    /// face with the same advances or of the same generic kind does not find
+    /// it, so the fonts added with [`Self::add_file`] and [`Self::add_dir`]
+    /// are taken first wherever they fit.
+    pub fn add_fallback_file(self, name: impl Into<String>, bytes: impl Into<Arc<[u8]>>) -> Self {
+        self.push(Source::Memory {
+            name: file_name_of(&name.into()),
+            bytes: bytes.into(),
+            fallback_only: true,
         });
         self
     }
@@ -335,6 +356,7 @@ impl FontLibrary {
             .map(|(name, bytes)| Source::Memory {
                 name: file_name_of(name),
                 bytes: Arc::clone(bytes),
+                fallback_only: false,
             })
             .collect();
         sources.extend(dirs.iter().map(|path| Source::Dir {
@@ -387,9 +409,19 @@ impl FontLibrary {
     /// nothing, and only by a library made to follow saved paths
     /// ([`layered`](Self::layered)): the path is text of the drawing.
     pub(crate) fn locate(&self, requested: &str) -> Option<FontFile> {
+        self.locate_with(requested, false)
+    }
+
+    /// [`locate`](Self::locate), finding the files added with
+    /// [`add_fallback_file`](Self::add_fallback_file) too when
+    /// `fallback_only` is set: the lookup of the fallback font itself.
+    pub(crate) fn locate_with(&self, requested: &str, fallback_only: bool) -> Option<FontFile> {
         let requested = requested.trim();
         for name in candidates(requested) {
-            if let Some((_, place)) = self.owner(&name) {
+            if let Some((layer, place)) = self.owner(&name) {
+                if !fallback_only && layer.state().is_fallback_only(&name) {
+                    continue;
+                }
                 let path = match place {
                     Place::Disk(path) => path,
                     Place::Memory(_) => PathBuf::new(),
@@ -624,10 +656,28 @@ impl FontLibrary {
 impl State {
     /// Where the file called `name` is in this layer's own bytes and
     /// folders.
+    /// True when the file called `name` that this layer finds first is a
+    /// fallback-only one.
+    fn is_fallback_only(&self, name: &str) -> bool {
+        self.sources
+            .iter()
+            .find_map(|source| match source {
+                Source::Memory {
+                    name: held,
+                    fallback_only,
+                    ..
+                } if held == name => Some(*fallback_only),
+                _ => None,
+            })
+            .unwrap_or(false)
+    }
+
     fn place(&mut self, name: &str) -> Option<Place> {
         for source in &mut self.sources {
             match source {
-                Source::Memory { name: held, bytes } => {
+                Source::Memory {
+                    name: held, bytes, ..
+                } => {
                     if held == name {
                         return Some(Place::Memory(Arc::clone(bytes)));
                     }
@@ -709,6 +759,11 @@ impl State {
         let mut names: Vec<String> = Vec::new();
         for source in &mut self.sources {
             match source {
+                // A fallback-only face is in no family.
+                Source::Memory {
+                    fallback_only: true,
+                    ..
+                } => {}
                 Source::Memory { name, .. } => names.push(name.clone()),
                 Source::Dir { path, listing } => {
                     let listing = listing.get_or_insert_with(|| list(path));

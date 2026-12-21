@@ -2,7 +2,8 @@
 //!
 //! A label is drawn as one string ([`ShapeFont::run`]): the pen is carried
 //! from a character to the next, two bytes pair into one big font shape, and
-//! a character no font of the style has is the font's question mark.
+//! a character no font of the style has is the font's question mark, or
+//! what stands in for it ([`place_label_with`]: the compile's fallback font).
 //!
 //! # Text that runs down the page
 //!
@@ -25,7 +26,7 @@ use crate::entities::mtext_format::{TextLine, TextLineKind};
 use crate::types::{Matrix3, Vector2, Vector3};
 
 use super::mtext_layout::{OVERLINE_Y, STRIKE_Y, UNDERLINE_Y};
-use super::shx::ShapeFont;
+use super::shx::{ShapeFont, StandIn};
 
 #[derive(Clone, Copy)]
 pub(crate) struct GlyphLabel<'a> {
@@ -63,10 +64,52 @@ pub(crate) fn place_label(
     label: &GlyphLabel<'_>,
     down: bool,
 ) -> Vec<Vec<Vector3>> {
+    place_label_with(font, label, down, &mut |_| None).strokes
+}
+
+/// A label placed with stand-ins for the characters its SHX fonts lack.
+pub(crate) struct Placed {
+    /// The strokes, a stand-in's included.
+    pub strokes: Vec<Vec<Vector3>>,
+    /// The room each run of TrueType stand-ins takes, in the order of the
+    /// text.
+    pub slots: Vec<Slot>,
+    /// A character no font of the style has and nothing stood in for: the
+    /// font's question mark drew it, or nothing did.
+    pub missing: bool,
+}
+
+/// The room a run of TrueType stand-in characters takes in a placed label:
+/// the start and the end of its baseline, and the point a capital's height
+/// over its start, placed as the label's strokes are (justified, fitted,
+/// slanted, mirrored), so a glyph run drawn on these axes sits where the
+/// characters belong.
+pub(crate) struct Slot {
+    pub text: String,
+    pub start: Vector3,
+    pub end: Vector3,
+    pub up: Vector3,
+}
+
+/// [`place_label`], each character no SHX font of the style has drawn by
+/// what `stand_in` gives for it ([`ShapeFont::run_with`]): an SHX stand-in
+/// as strokes among the others, a TrueType one as a [`Slot`] the caller
+/// fills with a glyph run. A shape number and text that runs down the page
+/// take no stand-in.
+pub(crate) fn place_label_with(
+    font: &ShapeFont,
+    label: &GlyphLabel<'_>,
+    down: bool,
+    stand_in: &mut dyn FnMut(char) -> Option<StandIn>,
+) -> Placed {
     let width_factor = width_factor(label);
     let above = font.above();
     let mut local = Vec::new();
     let mut stops = Vec::new();
+    // Each run of TrueType stand-ins: its text and where it starts and ends
+    // along the baseline, in font units widened by the width factor.
+    let mut slots: Vec<(String, f64, f64)> = Vec::new();
+    let mut missing = false;
     let cursor;
     if let Some(number) = label.shape_number {
         let (strokes, advance) = font
@@ -77,13 +120,29 @@ pub(crate) fn place_label(
         cursor = advance * width_factor;
     } else {
         let down = down && font.has_vertical_forms();
-        let run = font.run(label.text, down);
+        let run = font.run_with(label.text, down, stand_in);
+        missing = run.glyphs.iter().any(|glyph| glyph.missing);
         if down {
-            return place_down(label, &run, above);
+            return Placed {
+                strokes: place_down(label, &run, above),
+                slots: Vec::new(),
+                missing,
+            };
         }
-        for glyph in &run.glyphs {
+        for (glyph, ch) in run.glyphs.iter().zip(label.text.chars()) {
             stops.push(glyph.origin.x * width_factor);
             push_strokes(&mut local, &glyph.chains, width_factor);
+            if glyph.stood_in && glyph.chains.is_empty() {
+                let start = glyph.origin.x * width_factor;
+                let end = (glyph.origin.x + glyph.advance.x) * width_factor;
+                match slots.last_mut() {
+                    Some((text, _, last)) if (*last - start).abs() < 1e-9 => {
+                        text.push(ch);
+                        *last = end;
+                    }
+                    _ => slots.push((ch.to_string(), start, end)),
+                }
+            }
         }
         cursor = run.end.x * width_factor;
         stops.push(cursor);
@@ -102,7 +161,36 @@ pub(crate) fn place_label(
     } else {
         0.0
     };
-    place_local(label, local, cursor, above, Ink { span, below })
+    // Each slot goes through the placement as three points after the
+    // strokes, and comes back out of the end of what is placed.
+    let strokes_count = local.len();
+    for (_, start, end) in &slots {
+        local.push(vec![
+            Vector2::new(*start, 0.0),
+            Vector2::new(*end, 0.0),
+            Vector2::new(*start, above),
+        ]);
+    }
+    let mut strokes = place_local(label, local, cursor, above, Ink { span, below });
+    let marks = strokes.split_off(strokes_count);
+    let slots = slots
+        .into_iter()
+        .zip(marks)
+        .filter_map(|((text, _, _), mark)| match mark.as_slice() {
+            [start, end, up] => Some(Slot {
+                text,
+                start: *start,
+                end: *end,
+                up: *up,
+            }),
+            _ => None,
+        })
+        .collect();
+    Placed {
+        strokes,
+        slots,
+        missing,
+    }
 }
 
 /// A run drawn down the page, placed as the module's notes say: the font's

@@ -30,9 +30,11 @@
 //! original single-stroke font. [`Scene::font_substitutions`] says what
 //! stood in. A shape file is never replaced, since its numbers mean
 //! something else in another file. A character an SHX font has no shape for
-//! is drawn as the font's question mark, one a TrueType face lacks by
-//! another face that has it; [`Scene::fallbacks`] lists the text for which
-//! there was none.
+//! is drawn by the fallback font when it has one, else as the font's
+//! question mark; one a TrueType face lacks by another face that has it,
+//! else by the fallback font; [`Scene::fallbacks`] lists the text for which
+//! there was none. A font added with [`FontLibrary::add_fallback_file`] is
+//! reached only as the fallback font.
 //!
 //! The [advance table](#stroke-font-advances) lists every glyph of the
 //! built-in font, the Unicode scalar the renderer uses to select it, and the

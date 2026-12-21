@@ -24,7 +24,8 @@
 //! has. A character goes to the big font when a known page makes it such a
 //! pair, to the main font otherwise, and to a big font of a guessed page
 //! only when the main font lacks it. What no font has is the question mark
-//! of the font, as in AutoCAD ([`crate::shx::ShxFace::missing`]).
+//! of the font, as in AutoCAD ([`crate::shx::ShxFace::missing`]), unless the
+//! caller gives a stand-in for it ([`ShapeFont::run_with`]).
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -121,6 +122,23 @@ pub(crate) struct ShapeGlyph {
     /// No font of the style has the character: the question mark stands in,
     /// or nothing when the fonts have none.
     pub missing: bool,
+    /// No font of the style has the character and a [`StandIn`] took its
+    /// place: its strokes, or for a TrueType stand-in none and the room it
+    /// takes.
+    pub stood_in: bool,
+}
+
+/// What draws a character no SHX font of a style has, in its place in the
+/// string ([`ShapeFont::run_with`]): the fallback font's glyph.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct StandIn {
+    /// Its strokes in the style's font units, from where the character
+    /// begins; none for a TrueType glyph, which the compiler draws as a
+    /// glyph run in the room [`Self::advance`] leaves.
+    pub chains: Vec<Vec<Vector2>>,
+    /// How far it moves the rest of the string along the baseline, in the
+    /// style's font units.
+    pub advance: f64,
 }
 
 /// A string drawn with one pen, as AutoCAD draws it.
@@ -383,6 +401,21 @@ impl ShapeFont {
     /// the string by six tenths of a capital's height along the baseline, or
     /// by a capital's height down the page.
     pub(crate) fn run(&self, text: &str, vertical: bool) -> ShapeRun {
+        self.run_with(text, vertical, &mut |_| None)
+    }
+
+    /// [`Self::run`], a character no font of the style has drawn by what
+    /// `stand_in` gives for it instead of the question mark: the pen is not
+    /// moved for it, the rest of the string is moved by the stand-in's
+    /// advance, as a blank without a shape moves it. A character `stand_in`
+    /// gives nothing for is the question mark, and so is every one of text
+    /// that runs down the page.
+    pub(crate) fn run_with(
+        &self,
+        text: &str,
+        vertical: bool,
+        stand_in: &mut dyn FnMut(char) -> Option<StandIn>,
+    ) -> ShapeRun {
         let vertical = vertical && self.has_vertical_forms();
         let mut pen = self.face.pen(vertical);
         let blank = if vertical {
@@ -400,6 +433,30 @@ impl ShapeFont {
                 Some(pair) => (Some(pair), true),
                 None => self.pick(ch),
             };
+            let lacking = !found && !ch.is_whitespace() && !ch.is_control();
+            if let Some(stood) = lacking
+                .then(|| stand_in(ch))
+                .flatten()
+                .filter(|_| !vertical)
+            {
+                let at = pen.position();
+                let origin = Vector2::new(at[0], at[1]) + moved;
+                let chains = stood
+                    .chains
+                    .into_iter()
+                    .map(|chain| chain.into_iter().map(|point| point + origin).collect())
+                    .collect();
+                let advance = Vector2::new(stood.advance, 0.0);
+                moved = moved + advance;
+                glyphs.push(ShapeGlyph {
+                    chains,
+                    origin,
+                    advance,
+                    missing: false,
+                    stood_in: true,
+                });
+                continue;
+            }
             let shapeless = glyph.is_none() && ch.is_whitespace();
             let drawn = pen.draw(glyph);
             let origin = Vector2::new(drawn.start[0], drawn.start[1]) + moved;
@@ -417,7 +474,8 @@ impl ShapeFont {
                 chains,
                 origin,
                 advance: end - origin,
-                missing: !found && !ch.is_whitespace() && !ch.is_control(),
+                missing: lacking,
+                stood_in: false,
             });
             if escaped.is_some() {
                 chars.next();
@@ -426,6 +484,7 @@ impl ShapeFont {
                     origin: end,
                     advance: Vector2::new(0.0, 0.0),
                     missing: false,
+                    stood_in: false,
                 });
             }
         }
