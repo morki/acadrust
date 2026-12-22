@@ -711,6 +711,36 @@ fn text_callout(
     compile(doc, &CompileOptions::default())
 }
 
+/// The baselines of a text callout's words: the distinct lowest points of
+/// the strokes right of the landing, where the text stands.
+fn text_lines(scene: &Scene) -> usize {
+    let mut bottoms: Vec<f64> = scene
+        .strokes
+        .iter()
+        .filter(|stroke| stroke.points.iter().all(|point| point.x > 12.4))
+        .filter_map(|stroke| stroke.points.iter().map(|point| point.y).reduce(f64::min))
+        .collect();
+    bottoms.sort_by(f64::total_cmp);
+    bottoms.dedup_by(|a, b| (*a - *b).abs() < 1.0);
+    bottoms.len()
+}
+
+#[test]
+fn mleader_text_wraps_at_its_width_only_with_word_break() {
+    // Three words far wider than the stored text width of 3: AutoCAD keeps
+    // them on one line when the multileader's word break (DXF 295) is off,
+    // and wraps them at the width when it is on.
+    let long = |word_break: bool| {
+        text_callout(&mut doc(), |leader| {
+            leader.context.text_string = "AAAA BBBB CCCC".to_string();
+            leader.context.text_width = 3.0;
+            leader.context.word_break = word_break;
+        })
+    };
+    assert_eq!(text_lines(&long(false)), 1, "word break off: one line");
+    assert_eq!(text_lines(&long(true)), 3, "word break on: a word a line");
+}
+
 #[test]
 fn mleader_text_frame_stands_the_landing_gap_off_the_text() {
     let scene = text_callout(&mut doc(), |leader| leader.text_frame = true);
